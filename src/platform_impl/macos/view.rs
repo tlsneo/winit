@@ -130,6 +130,9 @@ pub struct ViewState {
     ime_allowed: Cell<bool>,
     ime_context: Cell<Option<crate::platform::macos::MacOSImeContext>>,
     interpreting_ime: Cell<bool>,
+    // Only the actual dynamic interpretKeyEvents call lends this event.
+    // No native callback text is matched against a later input delivery.
+    interpreting_key: RefCell<Option<Retained<NSEvent>>>,
     pending_ime_clear: Cell<bool>,
     discarding_ime: Cell<bool>,
 
@@ -407,8 +410,9 @@ declare_class!(
         }
 
         #[method(insertText:replacementRange:)]
-        fn insert_text(&self, string: &NSObject, _replacement_range: NSRange) {
-            // TODO: Use _replacement_range, requires changing the event to report surrounding text.
+        fn insert_text(&self, string: &NSObject, replacement_range: NSRange) {
+            // Explicit replacement ranges require a qualified surrounding-text
+            // snapshot; this direct path handles only the default replacement.
             trace_scope!("insertText:replacementRange:");
             if self.ivars().discarding_ime.get() { return; }
 
@@ -424,13 +428,12 @@ declare_class!(
             };
 
             let is_control = string.chars().next().is_some_and(|c| c.is_control());
+            let composing = unsafe { self.hasMarkedText() } || self.ivars().pending_ime_clear.get();
 
             // A clear earlier in this same actual interpretation can precede
             // the commit. Do not lose its replacement merely because markedText
             // is now empty.
-            if (unsafe { self.hasMarkedText() } || self.ivars().pending_ime_clear.get())
-                && self.is_ime_enabled() && !is_control
-            {
+            if composing && self.is_ime_enabled() && !is_control {
                 self.ivars().pending_ime_clear.set(false);
                 self.ivars().ime_state.set(ImeState::Committed);
                 self.queue_ime_event(Ime::Preedit(String::new(), None), None);
@@ -439,6 +442,28 @@ declare_class!(
                     *self.ivars().marked_text.borrow_mut() = NSMutableAttributedString::new();
                     self.ivars().ime_state.set(ImeState::Ground);
                 }
+            } else if !composing
+                && self.ivars().ime_context.get().is_some()
+                && self.ivars().ime_allowed.get()
+                && replacement_range.location == NSNotFound as usize
+                && !string.is_empty()
+                && !string.chars().any(char::is_control)
+                && self.accepts_direct_ime_text(&string)
+            {
+                // An unmarked insertText is either the normal printable key
+                // (which Winit already forwards) or real substituted text.
+                // Outside keyDown the actual callback itself is the source.
+                if !self.is_ime_enabled() {
+                    *self.ivars().input_source.borrow_mut() = self.current_input_source();
+                    self.queue_ime_event(Ime::Enabled, None);
+                }
+                let interpreting = self.ivars().interpreting_ime.get();
+                self.ivars().ime_state.set(if interpreting {
+                    ImeState::Committed
+                } else {
+                    ImeState::Ground
+                });
+                self.queue_ime_event(Ime::Commit(string), None);
             }
         }
 
@@ -498,7 +523,9 @@ declare_class!(
             if self.ivars().ime_allowed.get() {
                 let events_for_nsview = NSArray::from_slice(&[&*event]);
                 let was_interpreting = self.ivars().interpreting_ime.replace(true);
+                let previous_key = self.ivars().interpreting_key.replace(Some(event.clone()));
                 unsafe { self.interpretKeyEvents(&events_for_nsview) };
+                self.ivars().interpreting_key.replace(previous_key);
                 self.ivars().interpreting_ime.set(was_interpreting);
                 if !was_interpreting {
                     composition_ended = self.finish_ime_clear();
@@ -868,6 +895,7 @@ impl WinitView {
             ime_allowed: Default::default(),
             ime_context: Default::default(),
             interpreting_ime: Default::default(),
+            interpreting_key: Default::default(),
             pending_ime_clear: Default::default(),
             discarding_ime: Default::default(),
             forward_key_to_app: Default::default(),
@@ -944,6 +972,30 @@ impl WinitView {
         } else {
             self.queue_event(WindowEvent::Ime(event));
         }
+    }
+
+    fn accepts_direct_ime_text(&self, inserted: &str) -> bool {
+        let key = self.ivars().interpreting_key.borrow();
+        let Some(event) = key.as_deref() else {
+            return true;
+        };
+        if self.ivars().forward_key_to_app.get() {
+            return false;
+        }
+        let mods = event_mods(event).state;
+        if mods.control_key() || mods.super_key() || option_is_alt(event, self.option_as_alt()) {
+            return false;
+        }
+        if unsafe { event.characters() }.is_some_and(|text| text.to_string() == inserted) {
+            return false;
+        }
+        if mods.alt_key()
+            && unsafe { event.charactersIgnoringModifiers() }
+                .is_some_and(|text| text.to_string() == inserted)
+        {
+            return false;
+        }
+        true
     }
 
     fn finish_ime_clear(&self) -> bool {
@@ -1261,20 +1313,21 @@ fn mouse_button(event: &NSEvent) -> MouseButton {
     }
 }
 
-// NOTE: to get option as alt working we need to rewrite events
-// we're getting from the operating system, which makes it
-// impossible to provide such events as extra in `KeyEvent`.
-fn replace_event(event: &NSEvent, option_as_alt: OptionAsAlt) -> Retained<NSEvent> {
+fn option_is_alt(event: &NSEvent, option_as_alt: OptionAsAlt) -> bool {
     let ev_mods = event_mods(event).state;
-    let ignore_alt_characters = match option_as_alt {
+    (match option_as_alt {
         OptionAsAlt::OnlyLeft if lalt_pressed(event) => true,
         OptionAsAlt::OnlyRight if ralt_pressed(event) => true,
         OptionAsAlt::Both if ev_mods.alt_key() => true,
         _ => false,
-    } && !ev_mods.control_key()
-        && !ev_mods.super_key();
+    }) && !ev_mods.control_key() && !ev_mods.super_key()
+}
 
-    if ignore_alt_characters {
+// NOTE: to get option as alt working we need to rewrite events
+// we're getting from the operating system, which makes it
+// impossible to provide such events as extra in `KeyEvent`.
+fn replace_event(event: &NSEvent, option_as_alt: OptionAsAlt) -> Retained<NSEvent> {
+    if option_is_alt(event, option_as_alt) {
         let ns_chars = unsafe {
             event.charactersIgnoringModifiers().expect("expected characters to be non-null")
         };
