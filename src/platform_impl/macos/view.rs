@@ -31,7 +31,8 @@ use crate::event::{
     WindowEvent,
 };
 use crate::keyboard::{Key, KeyCode, KeyLocation, ModifiersState, NamedKey};
-use crate::platform::macos::{MacOSNativeInput, MacOSNativeInputOrigin, OptionAsAlt};
+use crate::platform::macos::{MacOSImeQuery, MacOSNativeInput, MacOSNativeInputOrigin, OptionAsAlt};
+use super::ime_query::bytes as query_bytes;
 
 #[derive(Debug)]
 struct CursorState {
@@ -109,6 +110,14 @@ fn get_left_modifier_code(key: &Key) -> KeyCode {
     }
 }
 
+/// Actual marked-text offsets before the application adopts its next layout.
+/// Text itself remains in the original Winit marked_text.
+#[derive(Clone, Copy, Debug)]
+struct PendingImeMark {
+    replaced: NSRange,
+    selected: NSRange,
+}
+
 #[derive(Debug)]
 pub struct ViewState {
     /// Strong reference to the global application state.
@@ -129,6 +138,8 @@ pub struct ViewState {
     /// Can be set using `set_ime_allowed`
     ime_allowed: Cell<bool>,
     ime_context: Cell<Option<crate::platform::macos::MacOSImeContext>>,
+    ime_query: RefCell<Option<MacOSImeQuery>>,
+    pending_ime_mark: Cell<Option<PendingImeMark>>,
     interpreting_ime: Cell<bool>,
     // Only the actual dynamic interpretKeyEvents call lends this event.
     // No native callback text is matched against a later input delivery.
@@ -260,19 +271,31 @@ declare_class!(
         fn marked_range(&self) -> NSRange {
             trace_scope!("markedRange");
             let length = self.ivars().marked_text.borrow().length();
-            if length > 0 {
-                NSRange::new(0, length)
+            if length == 0 {
+                return not_found();
+            }
+            if let Some(mark) = self.ivars().pending_ime_mark.get() {
+                return NSRange::new(mark.replaced.location, length);
+            }
+            if let Some(query) = self.ivars().ime_query.borrow().as_ref() {
+                return query.marked.clone().map(ns_range).unwrap_or_else(not_found);
+            }
+            if self.ivars().ime_context.get().is_some() {
+                not_found()
             } else {
-                // Documented to return `{NSNotFound, 0}` if there is no marked range.
-                NSRange::new(NSNotFound as NSUInteger, 0)
+                NSRange::new(0, length)
             }
         }
 
         #[method(selectedRange)]
         fn selected_range(&self) -> NSRange {
             trace_scope!("selectedRange");
-            // Documented to return `{NSNotFound, 0}` if there is no selection.
-            NSRange::new(NSNotFound as NSUInteger, 0)
+            if let Some(mark) = self.ivars().pending_ime_mark.get() {
+                return mark.selected;
+            }
+            self.ivars().ime_query.borrow().as_ref()
+                .map(|query| ns_range(query.selected_range()))
+                .unwrap_or_else(not_found)
         }
 
         #[method(setMarkedText:selectedRange:replacementRange:)]
@@ -280,9 +303,9 @@ declare_class!(
             &self,
             string: &NSObject,
             selected_range: NSRange,
-            _replacement_range: NSRange,
+            replacement_range: NSRange,
         ) {
-            // TODO: Use _replacement_range, requires changing the event to report surrounding text.
+            // Explicit replacement metadata still needs application-side qualification.
             trace_scope!("setMarkedText:selectedRange:replacementRange:");
             if self.ivars().discarding_ime.get() { return; }
             let had_marked = unsafe { self.hasMarkedText() };
@@ -306,6 +329,7 @@ declare_class!(
                 )
             };
 
+            self.observe_native_mark(string.length(), selected_range, replacement_range);
             // Update marked text.
             *self.ivars().marked_text.borrow_mut() = marked_text;
 
@@ -380,33 +404,83 @@ declare_class!(
         #[method_id(attributedSubstringForProposedRange:actualRange:)]
         fn attributed_substring_for_proposed_range(
             &self,
-            _range: NSRange,
-            _actual_range: *mut NSRange,
+            range: NSRange,
+            actual_range: *mut NSRange,
         ) -> Option<Retained<NSAttributedString>> {
             trace_scope!("attributedSubstringForProposedRange:actualRange:");
-            None
+            // SAFETY: AppKit supplies an optional writable NSRange.
+            unsafe { write_range(actual_range, not_found()) };
+            let result = (|| {
+                let range = rust_range(range)?;
+                let query = self.ivars().ime_query.borrow();
+                let query = query.as_ref()?;
+                let text = if let Some(mark) = self.ivars().pending_ime_mark.get() {
+                    // The original marked state overlays the adopted text only
+                    // until the application adopts its next actual frame.
+                    let mut text = query.text.clone();
+                    let replacement = query_bytes(&text, rust_range(mark.replaced)?)?;
+                    text.replace_range(
+                        replacement,
+                        &self.ivars().marked_text.borrow().string().to_string(),
+                    );
+                    text.get(query_bytes(&text, range.clone())?)?.to_owned()
+                } else {
+                    query.substring(range.clone())?.to_owned()
+                };
+                Some((text, ns_range(range)))
+            })();
+            result.map(|(text, range)| {
+                // SAFETY: Same optional out parameter; only success writes it.
+                unsafe { write_range(actual_range, range) };
+                NSAttributedString::from_nsstring(&NSString::from_str(&text))
+            })
         }
-
         #[method(characterIndexForPoint:)]
-        fn character_index_for_point(&self, _point: NSPoint) -> NSUInteger {
+        fn character_index_for_point(&self, point: NSPoint) -> NSUInteger {
             trace_scope!("characterIndexForPoint:");
-            0
+            if self.ivars().ime_context.get().is_none() {
+                return 0;
+            }
+            if self.ivars().pending_ime_mark.get().is_some() {
+                return NSNotFound as NSUInteger;
+            }
+            let point = self.convertPoint_fromView(self.window().convertPointFromScreen(point), None);
+            self.ivars().ime_query.borrow().as_ref()
+                .and_then(|query| query.hit_test([point.x, point.y]))
+                .unwrap_or(NSNotFound as NSUInteger)
         }
 
         #[method(firstRectForCharacterRange:actualRange:)]
         fn first_rect_for_character_range(
             &self,
-            _range: NSRange,
-            _actual_range: *mut NSRange,
+            range: NSRange,
+            actual_range: *mut NSRange,
         ) -> NSRect {
             trace_scope!("firstRectForCharacterRange:actualRange:");
-            let rect = NSRect::new(
-                self.ivars().ime_position.get(),
-                self.ivars().ime_size.get()
-            );
-            // Return value is expected to be in screen coordinates, so we need a conversion here
-            self.window()
-                .convertRectToScreen(self.convertRect_toView(rect, None))
+            // SAFETY: AppKit supplies an optional writable NSRange.
+            unsafe { write_range(actual_range, not_found()) };
+            let rect = {
+                let query = self.ivars().ime_query.borrow();
+                if let Some(query) = query.as_ref() {
+                    if self.ivars().pending_ime_mark.get().is_none() {
+                        let Some((actual, [x0, y0, x1, y1])) =
+                            rust_range(range).and_then(|range| query.first_rect(range))
+                        else {
+                            return NSRect::new(NSPoint::new(0., 0.), NSSize::new(0., 0.));
+                        };
+                        // SAFETY: Same optional out parameter, only actual layout writes it.
+                        unsafe { write_range(actual_range, ns_range(actual)) };
+                        NSRect::new(NSPoint::new(x0, y0), NSSize::new(x1 - x0, y1 - y0))
+                    } else {
+                        // The actual candidate position remains available, but
+                        // the pending mark has not acquired its new layout.
+                        NSRect::new(self.ivars().ime_position.get(), self.ivars().ime_size.get())
+                    }
+                } else {
+                    NSRect::new(self.ivars().ime_position.get(), self.ivars().ime_size.get())
+                }
+            };
+            self.window().convertRectToScreen(self.convertRect_toView(rect, None))
         }
 
         #[method(insertText:replacementRange:)]
@@ -894,6 +968,8 @@ impl WinitView {
             input_source: Default::default(),
             ime_allowed: Default::default(),
             ime_context: Default::default(),
+            ime_query: Default::default(),
+            pending_ime_mark: Default::default(),
             interpreting_ime: Default::default(),
             interpreting_key: Default::default(),
             pending_ime_clear: Default::default(),
@@ -963,6 +1039,11 @@ impl WinitView {
     }
 
     fn queue_ime_event(&self, event: Ime, end: Option<crate::platform::macos::MacOSImeEnd>) {
+        // Commit/end can change committed text or restore replaced text.
+        // Only the application owns that next document and geometry.
+        if end.is_some() || matches!(&event, Ime::Commit(_)) {
+            self.clear_ime_query();
+        }
         if let Some(context) = self.ivars().ime_context.get() {
             self.ivars().app_delegate.maybe_queue_ime_window_event(
                 self.window().id(),
@@ -1015,6 +1096,58 @@ impl WinitView {
         self.ivars().discarding_ime.set(false);
     }
 
+    fn clear_ime_query(&self) {
+        self.ivars().ime_query.borrow_mut().take();
+        self.ivars().pending_ime_mark.set(None);
+    }
+
+    fn observe_native_mark(&self, length: usize, selected: NSRange, replacement: NSRange) {
+        if length == 0 || replacement.location != NSNotFound as usize {
+            self.clear_ime_query();
+            return;
+        }
+        let replaced = {
+            let query = self.ivars().ime_query.borrow();
+            let Some(query) = query.as_ref() else { return };
+            self.ivars().pending_ime_mark.get().map(|mark| mark.replaced)
+                .unwrap_or_else(|| ns_range(query.marked.clone().unwrap_or_else(|| query.selected_range())))
+        };
+        let selected = if selected.location == NSNotFound as usize {
+            not_found()
+        } else {
+            let start = selected.location.min(length);
+            let end = selected.location.saturating_add(selected.length).min(length);
+            NSRange::new(replaced.location + start, end - start)
+        };
+        self.ivars().pending_ime_mark.set(Some(PendingImeMark { replaced, selected }));
+    }
+
+    pub(super) fn set_ime_query(&self, query: MacOSImeQuery) -> bool {
+        if self.ivars().ime_context.get() != Some(query.context) || !query.valid() {
+            return false;
+        }
+        if let Some(pending) = self.ivars().pending_ime_mark.get() {
+            let actual = self.ivars().marked_text.borrow().length();
+            if query.marked.as_ref() != Some(&(pending.replaced.location..pending.replaced.location + actual))
+                || (pending.selected.location != NSNotFound as usize
+                    && ns_range(query.selected_range()) != pending.selected)
+            {
+                return false;
+            }
+        } else if self.ivars().ime_query.borrow().as_ref() == Some(&query) {
+            return true;
+        }
+        let native_mark = self.ivars().marked_text.borrow().string().to_string();
+        let projected_mark = query.marked.clone().and_then(|range| query.substring(range)).unwrap_or("");
+        if native_mark != projected_mark {
+            return false;
+        }
+        self.ivars().pending_ime_mark.set(None);
+        *self.ivars().ime_query.borrow_mut() = Some(query);
+        self.inputContext().expect("input context").invalidateCharacterCoordinates();
+        true
+    }
+
     pub(super) fn set_ime_context(&self, context: Option<crate::platform::macos::MacOSImeContext>) {
         if self.ivars().ime_context.get() == context {
             return;
@@ -1022,6 +1155,7 @@ impl WinitView {
         // Keep the old association through the actual cancellation callback
         // and any resulting terminal output.
         self.set_ime_allowed(false);
+        self.clear_ime_query();
         self.ivars().ime_context.set(context);
         if context.is_some() {
             self.set_ime_allowed(true);
@@ -1310,6 +1444,28 @@ fn mouse_button(event: &NSEvent) -> MouseButton {
         3 => MouseButton::Back,
         4 => MouseButton::Forward,
         n => MouseButton::Other(n as u16),
+    }
+}
+
+fn not_found() -> NSRange {
+    NSRange::new(NSNotFound as NSUInteger, 0)
+}
+
+fn ns_range(range: std::ops::Range<usize>) -> NSRange {
+    NSRange::new(range.start, range.end - range.start)
+}
+
+fn rust_range(range: NSRange) -> Option<std::ops::Range<usize>> {
+    if range.location == NSNotFound as usize {
+        return None;
+    }
+    Some(range.location..range.location.checked_add(range.length)?)
+}
+
+unsafe fn write_range(target: *mut NSRange, range: NSRange) {
+    if !target.is_null() {
+        // SAFETY: The caller supplies the actual writable out pointer.
+        unsafe { target.write(range) };
     }
 }
 

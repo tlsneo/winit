@@ -12,6 +12,7 @@ mod menu;
 mod monitor;
 mod observer;
 mod view;
+mod ime_query;
 mod window;
 mod window_delegate;
 

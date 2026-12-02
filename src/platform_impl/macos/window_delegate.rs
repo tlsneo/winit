@@ -1729,6 +1729,10 @@ impl WindowExtMacOS for WindowDelegate {
         self.view().set_ime_context(context);
     }
 
+    fn set_ime_query(&self, query: crate::platform::macos::MacOSImeQuery) -> bool {
+        self.view().set_ime_query(query)
+    }
+
     #[inline]
     fn simple_fullscreen(&self) -> bool {
         self.ivars().is_simple_fullscreen.get()

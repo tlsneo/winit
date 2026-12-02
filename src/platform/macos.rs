@@ -111,6 +111,52 @@ pub struct MacOSImeContext {
     pub admission_epoch: u64,
 }
 
+/// Immutable text and geometry of one adopted application editor frame.
+/// All character indices and ranges use UTF-16 code units. Coordinates are
+/// in the original window's client logical space (x right, y down).
+#[cfg(target_os = "macos")]
+#[derive(Clone, Debug, PartialEq)]
+pub struct MacOSImeQuery {
+    /// Original binding for this exact snapshot.
+    pub context: MacOSImeContext,
+    /// Original edit, selection, composition, layout and coordinate revisions.
+    pub version: [u64; 5],
+    /// Visible text, including its current marked range.
+    pub text: String,
+    /// Directional selection endpoints and their affinity (upstream/downstream).
+    pub selection: [(usize, u8); 2],
+    /// Marked range in this exact visible text.
+    pub marked: Option<std::ops::Range<usize>>,
+    /// Actual layout fragments; never estimated from text length.
+    pub geometry: Vec<MacOSImeGeometry>,
+}
+
+/// Actual geometry of one application text cluster or caret.
+#[cfg(target_os = "macos")]
+#[derive(Clone, Debug, PartialEq)]
+pub enum MacOSImeGeometry {
+    /// Contiguous visual cluster.
+    Cluster {
+        /// Visible UTF-16 range.
+        range: std::ops::Range<usize>,
+        /// Original layout line.
+        line: usize,
+        /// Client logical [left, top, right, bottom].
+        rect: [f64; 4],
+    },
+    /// Actual insertion boundary.
+    Caret {
+        /// Visible UTF-16 index.
+        index: usize,
+        /// Original upstream/downstream affinity (zero/one).
+        affinity: u8,
+        /// Original layout line.
+        line: usize,
+        /// Client logical [left, top, right, bottom].
+        rect: [f64; 4],
+    },
+}
+
 /// Additional facts about the end of an original IME operation.
 #[cfg(target_os = "macos")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -147,6 +193,12 @@ pub trait WindowExtMacOS {
     /// event-loop boundary, not from within native text interpretation.
     #[cfg(target_os = "macos")]
     fn set_ime_context(&self, context: Option<MacOSImeContext>);
+
+    /// Adopt a read-only frame for the already bound editor. A different or
+    /// withdrawn context is not allowed to replace the current snapshot.
+    /// Returns false if the actual binding or marked text does not match.
+    #[cfg(target_os = "macos")]
+    fn set_ime_query(&self, query: MacOSImeQuery) -> bool;
 
     /// Returns whether or not the window is in simple fullscreen mode.
     fn simple_fullscreen(&self) -> bool;
@@ -231,6 +283,11 @@ impl WindowExtMacOS for Window {
     #[cfg(target_os = "macos")]
     fn set_ime_context(&self, context: Option<MacOSImeContext>) {
         self.window.maybe_wait_on_main(move |w| w.set_ime_context(context));
+    }
+
+    #[cfg(target_os = "macos")]
+    fn set_ime_query(&self, query: MacOSImeQuery) -> bool {
+        self.window.maybe_wait_on_main(move |w| w.set_ime_query(query))
     }
 
     #[inline]
