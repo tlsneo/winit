@@ -30,7 +30,10 @@ use crate::event::Event;
 use crate::event_loop::{
     ActiveEventLoop as RootWindowTarget, ControlFlow, DeviceEvents, EventLoopClosed,
 };
-use crate::platform::macos::{ActivationPolicy, MacOSNativeInputOrigin, MacOSOrderedEventReceipt};
+use crate::platform::macos::{
+    ActivationPolicy, MacOSImeEventFacts, MacOSNativeInputOrigin, MacOSOrderedEventReceipt,
+    MacOSWindowEventOrigin,
+};
 use crate::platform::pump_events::PumpStatus;
 use crate::platform_impl::platform::cursor::CustomCursor;
 use crate::window::{CustomCursor as RootCustomCursor, CustomCursorSource, Theme};
@@ -69,23 +72,33 @@ impl PanicInfo {
 pub struct ActiveEventLoop {
     delegate: Retained<ApplicationDelegate>,
     pub(super) mtm: MainThreadMarker,
-    native_input_origin: Option<MacOSNativeInputOrigin>,
+    window_event_origin: Option<MacOSWindowEventOrigin>,
     ordered_user_sequence: Option<u64>,
 }
 
 impl ActiveEventLoop {
     pub(super) fn new_root(
         delegate: Retained<ApplicationDelegate>,
-        native_input_origin: Option<MacOSNativeInputOrigin>,
+        window_event_origin: Option<MacOSWindowEventOrigin>,
         ordered_user_sequence: Option<u64>,
     ) -> RootWindowTarget {
         let mtm = MainThreadMarker::from(&*delegate);
-        let p = Self { delegate, mtm, native_input_origin, ordered_user_sequence };
+        let p = Self { delegate, mtm, window_event_origin, ordered_user_sequence };
         RootWindowTarget { p, _marker: PhantomData }
     }
 
     pub(crate) fn native_input_origin(&self) -> Option<&MacOSNativeInputOrigin> {
-        self.native_input_origin.as_ref()
+        match self.window_event_origin.as_ref() {
+            Some(MacOSWindowEventOrigin::Native(origin)) => Some(origin),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn ime_event_facts(&self) -> Option<MacOSImeEventFacts> {
+        match self.window_event_origin.as_ref() {
+            Some(MacOSWindowEventOrigin::Ime(facts)) => Some(*facts),
+            _ => None,
+        }
     }
 
     pub(crate) fn ordered_user_sequence(&self) -> Option<u64> {
@@ -276,7 +289,7 @@ impl<T> EventLoop<T> {
                 p: ActiveEventLoop {
                     delegate,
                     mtm,
-                    native_input_origin: None,
+                    window_event_origin: None,
                     ordered_user_sequence: None,
                 },
                 _marker: PhantomData,

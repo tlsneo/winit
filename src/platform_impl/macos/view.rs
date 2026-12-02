@@ -128,6 +128,10 @@ pub struct ViewState {
     ///
     /// Can be set using `set_ime_allowed`
     ime_allowed: Cell<bool>,
+    ime_context: Cell<Option<crate::platform::macos::MacOSImeContext>>,
+    interpreting_ime: Cell<bool>,
+    pending_ime_clear: Cell<bool>,
+    discarding_ime: Cell<bool>,
 
     /// True if the current key event should be forwarded
     /// to the application, even during IME
@@ -277,6 +281,8 @@ declare_class!(
         ) {
             // TODO: Use _replacement_range, requires changing the event to report surrounding text.
             trace_scope!("setMarkedText:selectedRange:replacementRange:");
+            if self.ivars().discarding_ime.get() { return; }
+            let had_marked = unsafe { self.hasMarkedText() };
 
             // SAFETY: This method is guaranteed to get either a `NSString` or a `NSAttributedString`.
             let (marked_text, string) = if string.is_kind_of::<NSAttributedString>() {
@@ -303,7 +309,7 @@ declare_class!(
             // Notify IME is active if application still doesn't know it.
             if self.ivars().ime_state.get() == ImeState::Disabled {
                 *self.ivars().input_source.borrow_mut() = self.current_input_source();
-                self.queue_event(WindowEvent::Ime(Ime::Enabled));
+                self.queue_ime_event(Ime::Enabled, None);
             }
 
             if unsafe { self.hasMarkedText() } {
@@ -333,23 +339,32 @@ declare_class!(
             };
 
             // Send WindowEvent for updating marked text
-            self.queue_event(WindowEvent::Ime(Ime::Preedit(string.to_string(), cursor_range)));
+            if string.is_empty() && (had_marked || self.ivars().pending_ime_clear.get()) {
+                self.ivars().pending_ime_clear.set(true);
+                if !self.ivars().interpreting_ime.get() {
+                    self.finish_ime_clear();
+                }
+            } else {
+                self.ivars().pending_ime_clear.set(false);
+                self.queue_ime_event(Ime::Preedit(string.to_string(), cursor_range), None);
+            }
         }
 
         #[method(unmarkText)]
         fn unmark_text(&self) {
             trace_scope!("unmarkText");
+            if self.ivars().discarding_ime.get() { return; }
+            let had_marked = unsafe { self.hasMarkedText() };
             *self.ivars().marked_text.borrow_mut() = NSMutableAttributedString::new();
-
-            let input_context = self.inputContext().expect("input context");
-            input_context.discardMarkedText();
-
-            self.queue_event(WindowEvent::Ime(Ime::Preedit(String::new(), None)));
+            if had_marked {
+                self.ivars().pending_ime_clear.set(true);
+            }
+            self.discard_platform_ime();
             if self.is_ime_enabled() {
-                // Leave the Preedit self.ivars()
                 self.ivars().ime_state.set(ImeState::Ground);
-            } else {
-                tracing::warn!("Expected to have IME enabled when receiving unmarkText");
+            }
+            if !self.ivars().interpreting_ime.get() {
+                self.finish_ime_clear();
             }
         }
 
@@ -395,6 +410,7 @@ declare_class!(
         fn insert_text(&self, string: &NSObject, _replacement_range: NSRange) {
             // TODO: Use _replacement_range, requires changing the event to report surrounding text.
             trace_scope!("insertText:replacementRange:");
+            if self.ivars().discarding_ime.get() { return; }
 
             // SAFETY: This method is guaranteed to get either a `NSString` or a `NSAttributedString`.
             let string = if string.is_kind_of::<NSAttributedString>() {
@@ -409,11 +425,20 @@ declare_class!(
 
             let is_control = string.chars().next().is_some_and(|c| c.is_control());
 
-            // Commit only if we have marked text.
-            if unsafe { self.hasMarkedText() } && self.is_ime_enabled() && !is_control {
-                self.queue_event(WindowEvent::Ime(Ime::Preedit(String::new(), None)));
-                self.queue_event(WindowEvent::Ime(Ime::Commit(string)));
+            // A clear earlier in this same actual interpretation can precede
+            // the commit. Do not lose its replacement merely because markedText
+            // is now empty.
+            if (unsafe { self.hasMarkedText() } || self.ivars().pending_ime_clear.get())
+                && self.is_ime_enabled() && !is_control
+            {
+                self.ivars().pending_ime_clear.set(false);
                 self.ivars().ime_state.set(ImeState::Committed);
+                self.queue_ime_event(Ime::Preedit(String::new(), None), None);
+                self.queue_ime_event(Ime::Commit(string), None);
+                if !self.ivars().interpreting_ime.get() {
+                    *self.ivars().marked_text.borrow_mut() = NSMutableAttributedString::new();
+                    self.ivars().ime_state.set(ImeState::Ground);
+                }
             }
         }
 
@@ -451,7 +476,10 @@ declare_class!(
                     *prev_input_source = current_input_source;
                     drop(prev_input_source);
                     self.ivars().ime_state.set(ImeState::Disabled);
-                    self.queue_event(WindowEvent::Ime(Ime::Disabled));
+                    self.ivars().pending_ime_clear.set(false);
+                    *self.ivars().marked_text.borrow_mut() = NSMutableAttributedString::new();
+                    self.discard_platform_ime();
+                    self.queue_ime_event(Ime::Disabled, Some(crate::platform::macos::MacOSImeEnd::SourceChanged));
                 }
             }
 
@@ -466,9 +494,15 @@ declare_class!(
             // we must send the `KeyboardInput` event during IME if it triggered
             // `doCommandBySelector`. (doCommandBySelector means that the keyboard input
             // is not handled by IME and should be handled by the application)
+            let mut composition_ended = false;
             if self.ivars().ime_allowed.get() {
                 let events_for_nsview = NSArray::from_slice(&[&*event]);
+                let was_interpreting = self.ivars().interpreting_ime.replace(true);
                 unsafe { self.interpretKeyEvents(&events_for_nsview) };
+                self.ivars().interpreting_ime.set(was_interpreting);
+                if !was_interpreting {
+                    composition_ended = self.finish_ime_clear();
+                }
 
                 // If the text was committed we must treat the next keyboard event as IME related.
                 if self.ivars().ime_state.get() == ImeState::Committed {
@@ -490,8 +524,14 @@ declare_class!(
                 _ => old_ime_state != self.ivars().ime_state.get(),
             };
 
-            if !had_ime_input || self.ivars().forward_key_to_app.get() {
+            let forward = self.ivars().forward_key_to_app.get();
+            if (!had_ime_input && !composition_ended) || forward {
                 let key_event = create_key_event(&event, true, unsafe { event.isARepeat() });
+                // A key that actually ended IME composition is not also a
+                // user cancellation of the surrounding editor.
+                if composition_ended && key_event.physical_key == crate::keyboard::PhysicalKey::Code(crate::keyboard::KeyCode::Escape) {
+                    return;
+                }
                 self.queue_native_event(&origin, WindowEvent::KeyboardInput {
                     device_id: DEVICE_ID,
                     event: key_event,
@@ -826,6 +866,10 @@ impl WinitView {
             ime_state: Default::default(),
             input_source: Default::default(),
             ime_allowed: Default::default(),
+            ime_context: Default::default(),
+            interpreting_ime: Default::default(),
+            pending_ime_clear: Default::default(),
+            discarding_ime: Default::default(),
             forward_key_to_app: Default::default(),
             marked_text: Default::default(),
             accepts_first_mouse,
@@ -890,6 +934,48 @@ impl WinitView {
         self.ivars().app_delegate.maybe_queue_window_event(self.window().id(), event);
     }
 
+    fn queue_ime_event(&self, event: Ime, end: Option<crate::platform::macos::MacOSImeEnd>) {
+        if let Some(context) = self.ivars().ime_context.get() {
+            self.ivars().app_delegate.maybe_queue_ime_window_event(
+                self.window().id(),
+                event,
+                crate::platform::macos::MacOSImeEventFacts { context, end },
+            );
+        } else {
+            self.queue_event(WindowEvent::Ime(event));
+        }
+    }
+
+    fn finish_ime_clear(&self) -> bool {
+        if !self.ivars().pending_ime_clear.replace(false) {
+            return false;
+        }
+        self.queue_ime_event(
+            Ime::Preedit(String::new(), None),
+            Some(crate::platform::macos::MacOSImeEnd::CompositionEnded),
+        );
+        true
+    }
+
+    fn discard_platform_ime(&self) {
+        self.ivars().discarding_ime.set(true);
+        self.inputContext().expect("input context").discardMarkedText();
+        self.ivars().discarding_ime.set(false);
+    }
+
+    pub(super) fn set_ime_context(&self, context: Option<crate::platform::macos::MacOSImeContext>) {
+        if self.ivars().ime_context.get() == context {
+            return;
+        }
+        // Keep the old association through the actual cancellation callback
+        // and any resulting terminal output.
+        self.set_ime_allowed(false);
+        self.ivars().ime_context.set(context);
+        if context.is_some() {
+            self.set_ime_allowed(true);
+        }
+    }
+
     fn scale_factor(&self) -> f64 {
         self.window().backingScaleFactor() as f64
     }
@@ -937,12 +1023,18 @@ impl WinitView {
             return;
         }
 
-        // Clear markedText
+        // Cancel the original platform composition before changing the
+        // association. discardMarkedText can synchronously call unmarkText.
+        let was_enabled = self.ivars().ime_state.get() != ImeState::Disabled;
+        self.ivars().ime_state.set(ImeState::Disabled);
+        self.ivars().pending_ime_clear.set(false);
         *self.ivars().marked_text.borrow_mut() = NSMutableAttributedString::new();
-
-        if self.ivars().ime_state.get() != ImeState::Disabled {
-            self.ivars().ime_state.set(ImeState::Disabled);
-            self.queue_event(WindowEvent::Ime(Ime::Disabled));
+        self.discard_platform_ime();
+        if was_enabled || self.ivars().ime_context.get().is_some() {
+            self.queue_ime_event(
+                Ime::Disabled,
+                Some(crate::platform::macos::MacOSImeEnd::BindingRevoked),
+            );
         }
     }
 

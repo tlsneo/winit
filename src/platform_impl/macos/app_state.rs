@@ -20,7 +20,8 @@ use super::{menu, WindowId, DEVICE_ID};
 use crate::event::{DeviceEvent, Event, StartCause, WindowEvent};
 use crate::event_loop::{ActiveEventLoop as RootActiveEventLoop, ControlFlow};
 use crate::platform::macos::{
-    MacOSNativeInputOrigin, MacOSOrderedEventReceipt, MacOSOrderedEventStatus,
+    MacOSImeEventFacts, MacOSNativeInputOrigin, MacOSOrderedEventReceipt, MacOSOrderedEventStatus,
+    MacOSWindowEventOrigin,
 };
 use crate::window::WindowId as RootWindowId;
 
@@ -360,7 +361,22 @@ impl ApplicationDelegate {
     ) {
         self.maybe_queue_event_with_origin(
             Event::WindowEvent { window_id: RootWindowId(window_id), event },
-            Some(origin),
+            Some(MacOSWindowEventOrigin::Native(origin)),
+        );
+    }
+
+    pub(crate) fn maybe_queue_ime_window_event(
+        &self,
+        window_id: WindowId,
+        event: crate::event::Ime,
+        facts: MacOSImeEventFacts,
+    ) {
+        self.maybe_queue_event_with_origin(
+            Event::WindowEvent {
+                window_id: RootWindowId(window_id),
+                event: WindowEvent::Ime(event),
+            },
+            Some(MacOSWindowEventOrigin::Ime(facts)),
         );
     }
 
@@ -413,7 +429,7 @@ impl ApplicationDelegate {
     fn maybe_queue_event_with_origin(
         &self,
         event: Event<HandlePendingUserEvents>,
-        origin: Option<MacOSNativeInputOrigin>,
+        origin: Option<MacOSWindowEventOrigin>,
     ) {
         // Most programmer actions in AppKit (e.g. change window fullscreen, set focused, etc.)
         // result in an event being queued, and applied at a later point.
@@ -433,7 +449,7 @@ impl ApplicationDelegate {
     fn queue_delivery(
         &self,
         event: Event<HandlePendingUserEvents>,
-        origin: Option<MacOSNativeInputOrigin>,
+        origin: Option<MacOSWindowEventOrigin>,
     ) {
         self.queue_delivery_closure(move |this| this.handle_event_with_origin(event, origin));
     }
@@ -459,7 +475,7 @@ impl ApplicationDelegate {
     fn handle_event_with_origin(
         &self,
         event: Event<HandlePendingUserEvents>,
-        origin: Option<MacOSNativeInputOrigin>,
+        origin: Option<MacOSWindowEventOrigin>,
     ) {
         let ordered_user_sequence = match &event {
             Event::UserEvent(HandlePendingUserEvents::Ordered { sequence, .. }) => Some(*sequence),

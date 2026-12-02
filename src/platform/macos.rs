@@ -98,8 +98,56 @@ use crate::event_loop::{ActiveEventLoop, EventLoopBuilder};
 use crate::monitor::MonitorHandle;
 use crate::window::{Window, WindowAttributes};
 
+/// The application's actual focused editor identity. This is an association,
+/// not authentication of externally generated input.
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MacOSImeContext {
+    /// The application's original editor entity.
+    pub editor: u64,
+    /// The lifetime of its private editor slot.
+    pub slot_generation: u64,
+    /// The current actual window/editor binding lifetime.
+    pub admission_epoch: u64,
+}
+
+/// Additional facts about the end of an original IME operation.
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MacOSImeEnd {
+    /// The platform composition ended without a commit.
+    CompositionEnded,
+    /// The input method changed, not the application's focused editor.
+    SourceChanged,
+    /// The application withdrew the actual window/editor binding.
+    BindingRevoked,
+}
+
+/// Metadata of this exact original Winit IME event.
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MacOSImeEventFacts {
+    /// Binding at production, not at delivery.
+    pub context: MacOSImeContext,
+    /// Present only for an actual terminal event.
+    pub end: Option<MacOSImeEnd>,
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Clone, Debug)]
+pub(crate) enum MacOSWindowEventOrigin {
+    Native(MacOSNativeInputOrigin),
+    Ime(MacOSImeEventFacts),
+}
+
 /// Additional methods on [`Window`] that are specific to MacOS.
 pub trait WindowExtMacOS {
+    /// Set the original window's IME association. Changing it cancels the old
+    /// platform composition before installing the new one. Call at a window
+    /// event-loop boundary, not from within native text interpretation.
+    #[cfg(target_os = "macos")]
+    fn set_ime_context(&self, context: Option<MacOSImeContext>);
+
     /// Returns whether or not the window is in simple fullscreen mode.
     fn simple_fullscreen(&self) -> bool;
 
@@ -180,6 +228,11 @@ pub trait WindowExtMacOS {
 }
 
 impl WindowExtMacOS for Window {
+    #[cfg(target_os = "macos")]
+    fn set_ime_context(&self, context: Option<MacOSImeContext>) {
+        self.window.maybe_wait_on_main(move |w| w.set_ime_context(context));
+    }
+
     #[inline]
     fn simple_fullscreen(&self) -> bool {
         self.window.maybe_wait_on_main(|w| w.simple_fullscreen())
@@ -489,6 +542,9 @@ pub trait ActiveEventLoopExtMacOS {
     /// Absent for events that did not come from the tagged native conversion.
     #[cfg(target_os = "macos")]
     fn native_input_origin(&self) -> Option<&MacOSNativeInputOrigin>;
+    /// Original IME association and terminal fact for this exact delivery.
+    #[cfg(target_os = "macos")]
+    fn ime_event_facts(&self) -> Option<MacOSImeEventFacts>;
     /// Original queue ordinal for a user event submitted through the ordered
     /// main-thread API, not for ordinary proxy wakeups or native input.
     #[cfg(target_os = "macos")]
@@ -511,6 +567,11 @@ impl ActiveEventLoopExtMacOS for ActiveEventLoop {
     #[cfg(target_os = "macos")]
     fn native_input_origin(&self) -> Option<&MacOSNativeInputOrigin> {
         self.p.native_input_origin()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn ime_event_facts(&self) -> Option<MacOSImeEventFacts> {
+        self.p.ime_event_facts()
     }
 
     #[cfg(target_os = "macos")]

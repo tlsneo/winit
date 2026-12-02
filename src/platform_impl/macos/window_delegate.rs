@@ -1725,6 +1725,10 @@ fn restore_and_release_display(monitor: &MonitorHandle) {
 }
 
 impl WindowExtMacOS for WindowDelegate {
+    fn set_ime_context(&self, context: Option<crate::platform::macos::MacOSImeContext>) {
+        self.view().set_ime_context(context);
+    }
+
     #[inline]
     fn simple_fullscreen(&self) -> bool {
         self.ivars().is_simple_fullscreen.get()
