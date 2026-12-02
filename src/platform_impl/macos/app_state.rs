@@ -1,7 +1,8 @@
 use std::any::Any;
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
 use std::mem;
-use std::rc::Weak;
+use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -18,7 +19,9 @@ use super::observer::{EventLoopWaker, RunLoop};
 use super::{menu, WindowId, DEVICE_ID};
 use crate::event::{DeviceEvent, Event, StartCause, WindowEvent};
 use crate::event_loop::{ActiveEventLoop as RootActiveEventLoop, ControlFlow};
-use crate::platform::macos::MacOSNativeInputOrigin;
+use crate::platform::macos::{
+    MacOSNativeInputOrigin, MacOSOrderedEventReceipt, MacOSOrderedEventStatus,
+};
 use crate::window::WindowId as RootWindowId;
 
 #[derive(Debug)]
@@ -46,8 +49,27 @@ pub(super) struct AppState {
     next_native_ordinal: Cell<u64>,
     delivery_owner: Arc<()>,
     queued_deliveries: Cell<usize>,
+    pending_ordered_events: RefCell<BTreeMap<u64, PendingOrderedEvent>>,
     // NOTE: This is strongly referenced by our `NSWindowDelegate` and our `NSView` subclass, and
     // as such should be careful to not add fields that, in turn, strongly reference those.
+}
+
+struct PendingOrderedEvent {
+    value: Box<dyn Any>,
+    receipt: MacOSOrderedEventReceipt,
+}
+
+impl std::fmt::Debug for PendingOrderedEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PendingOrderedEvent").field("receipt", &self.receipt).finish()
+    }
+}
+
+impl PendingOrderedEvent {
+    fn cancel(self) {
+        drop(self.value);
+        self.receipt.status.set(MacOSOrderedEventStatus::Cancelled);
+    }
 }
 
 declare_class!(
@@ -107,6 +129,7 @@ impl ApplicationDelegate {
             next_native_ordinal: Cell::new(0),
             delivery_owner: Arc::new(()),
             queued_deliveries: Cell::new(0),
+            pending_ordered_events: RefCell::new(BTreeMap::new()),
         });
         unsafe { msg_send_id![super(this), init] }
     }
@@ -204,12 +227,32 @@ impl ApplicationDelegate {
         self.is_running() && !self.exiting()
     }
 
-    pub(super) fn queue_ordered_user_event(&self, value: Box<dyn Any>) {
+    pub(super) fn queue_ordered_user_event(&self, value: Box<dyn Any>) -> MacOSOrderedEventReceipt {
         let sequence = self.allocate_native_ordinal();
-        self.queue_delivery(
-            Event::UserEvent(HandlePendingUserEvents::Ordered { sequence, value }),
-            None,
-        );
+        let receipt = MacOSOrderedEventReceipt {
+            sequence,
+            status: Rc::new(Cell::new(MacOSOrderedEventStatus::Queued)),
+        };
+        self.ivars()
+            .pending_ordered_events
+            .borrow_mut()
+            .insert(sequence, PendingOrderedEvent { value, receipt: receipt.clone() });
+        self.queue_delivery_closure(move |this| this.deliver_ordered_user_event(sequence));
+        receipt
+    }
+
+    fn deliver_ordered_user_event(&self, sequence: u64) {
+        let pending = self.ivars().pending_ordered_events.borrow_mut().remove(&sequence);
+        // The original loop may already have cancelled this payload. Its
+        // scheduled RunLoop block then has no authority to deliver anything.
+        let Some(pending) = pending else { return };
+        if !self.accepts_ordered_user_events() || !self.ivars().event_handler.ready() {
+            pending.cancel();
+            return;
+        }
+        let PendingOrderedEvent { value, receipt } = pending;
+        self.handle_event(Event::UserEvent(HandlePendingUserEvents::Ordered { sequence, value }));
+        receipt.status.set(MacOSOrderedEventStatus::Delivered);
     }
 
     /// Place the event handler in the application delegate for the duration
@@ -250,6 +293,13 @@ impl ApplicationDelegate {
     /// NOTE: that if the `NSApplication` has been launched then that state is preserved,
     /// and we won't need to re-launch the app if subsequent EventLoops are run.
     pub fn internal_exit(&self) {
+        // Close ordered admission and return the real queued payloads before
+        // notifying the original application that its event loop is ending.
+        self.exit();
+        let pending = mem::take(&mut *self.ivars().pending_ordered_events.borrow_mut());
+        for (_, event) in pending {
+            event.cancel();
+        }
         self.handle_event(Event::LoopExiting);
 
         self.set_is_running(false);
@@ -385,21 +435,17 @@ impl ApplicationDelegate {
         event: Event<HandlePendingUserEvents>,
         origin: Option<MacOSNativeInputOrigin>,
     ) {
+        self.queue_delivery_closure(move |this| this.handle_event_with_origin(event, origin));
+    }
+
+    fn queue_delivery_closure(&self, deliver: impl FnOnce(&Self) + 'static) {
         let pending = &self.ivars().queued_deliveries;
         pending.set(pending.get() + 1);
         let this = self.retain();
         self.ivars().run_loop.queue_closure(move || {
             let pending = &this.ivars().queued_deliveries;
             pending.set(pending.get() - 1);
-            // Preserve original Winit lifecycle delivery, including teardown.
-            // Only the newly submitted explicit user event closes with its
-            // owning loop; never discard a native WindowDestroyed callback.
-            if matches!(&event, Event::UserEvent(HandlePendingUserEvents::Ordered { .. }))
-                && !this.accepts_ordered_user_events()
-            {
-                return;
-            }
-            this.handle_event_with_origin(event, origin);
+            deliver(&this);
         });
         self.ivars().run_loop.wakeup();
     }

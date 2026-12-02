@@ -542,13 +542,54 @@ pub trait EventLoopProxyExtMacOS<T: 'static> {
     /// Queue a user event on the live original macOS event loop, after earlier
     /// queued responder outputs. Success is submission, not consumption.
     /// Returns the original event if called off-main-thread or after exit.
-    fn queue_ordered_event(&self, event: T) -> Result<(), crate::event_loop::EventLoopClosed<T>>;
+    fn queue_ordered_event(
+        &self,
+        event: T,
+    ) -> Result<MacOSOrderedEventReceipt, crate::event_loop::EventLoopClosed<T>>;
 }
 
 #[cfg(target_os = "macos")]
 impl<T: 'static> EventLoopProxyExtMacOS<T> for crate::event_loop::EventLoopProxy<T> {
-    fn queue_ordered_event(&self, event: T) -> Result<(), crate::event_loop::EventLoopClosed<T>> {
+    fn queue_ordered_event(
+        &self,
+        event: T,
+    ) -> Result<MacOSOrderedEventReceipt, crate::event_loop::EventLoopClosed<T>> {
         self.queue_ordered_event_impl(event)
+    }
+}
+
+/// The disposition of an ordered user event on its original event loop.
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MacOSOrderedEventStatus {
+    /// The original loop still owns the submitted payload.
+    Queued,
+    /// The original event handler returned after receiving the payload.
+    Delivered,
+    /// The original payload was released without entering its handler.
+    Cancelled,
+}
+
+/// Main-thread receipt for a single accepted ordered user event.
+///
+/// Delivery is not evidence of an application's semantic action or rendering.
+#[cfg(target_os = "macos")]
+#[derive(Clone, Debug)]
+pub struct MacOSOrderedEventReceipt {
+    pub(crate) sequence: u64,
+    pub(crate) status: Rc<std::cell::Cell<MacOSOrderedEventStatus>>,
+}
+
+#[cfg(target_os = "macos")]
+impl MacOSOrderedEventReceipt {
+    /// Ordinal assigned by the original responder and user-event producer.
+    pub fn sequence(&self) -> u64 {
+        self.sequence
+    }
+
+    /// Observe actual handoff or cancellation on the original loop.
+    pub fn status(&self) -> MacOSOrderedEventStatus {
+        self.status.get()
     }
 }
 

@@ -30,7 +30,7 @@ use crate::event::Event;
 use crate::event_loop::{
     ActiveEventLoop as RootWindowTarget, ControlFlow, DeviceEvents, EventLoopClosed,
 };
-use crate::platform::macos::{ActivationPolicy, MacOSNativeInputOrigin};
+use crate::platform::macos::{ActivationPolicy, MacOSNativeInputOrigin, MacOSOrderedEventReceipt};
 use crate::platform::pump_events::PumpStatus;
 use crate::platform_impl::platform::cursor::CustomCursor;
 use crate::window::{CustomCursor as RootCustomCursor, CustomCursorSource, Theme};
@@ -536,7 +536,10 @@ impl<T> EventLoopProxy<T> {
         }
     }
 
-    pub(crate) fn queue_ordered_event(&self, event: T) -> Result<(), EventLoopClosed<T>>
+    pub(crate) fn queue_ordered_event(
+        &self,
+        event: T,
+    ) -> Result<MacOSOrderedEventReceipt, EventLoopClosed<T>>
     where
         T: 'static,
     {
@@ -551,8 +554,7 @@ impl<T> EventLoopProxy<T> {
         {
             return Err(EventLoopClosed(event));
         }
-        delegate.queue_ordered_user_event(Box::new(event));
-        Ok(())
+        Ok(delegate.queue_ordered_user_event(Box::new(event)))
     }
 
     pub fn send_event(&self, event: T) -> Result<(), EventLoopClosed<T>> {

@@ -558,7 +558,10 @@ impl<T: 'static> Clone for EventLoopProxy<T> {
 
 impl<T: 'static> EventLoopProxy<T> {
     #[cfg(macos_platform)]
-    pub(crate) fn queue_ordered_event_impl(&self, event: T) -> Result<(), EventLoopClosed<T>> {
+    pub(crate) fn queue_ordered_event_impl(
+        &self,
+        event: T,
+    ) -> Result<crate::platform::macos::MacOSOrderedEventReceipt, EventLoopClosed<T>> {
         self.event_loop_proxy.queue_ordered_event(event)
     }
 
