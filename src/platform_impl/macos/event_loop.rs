@@ -30,7 +30,7 @@ use crate::event::Event;
 use crate::event_loop::{
     ActiveEventLoop as RootWindowTarget, ControlFlow, DeviceEvents, EventLoopClosed,
 };
-use crate::platform::macos::ActivationPolicy;
+use crate::platform::macos::{ActivationPolicy, MacOSNativeInputOrigin};
 use crate::platform::pump_events::PumpStatus;
 use crate::platform_impl::platform::cursor::CustomCursor;
 use crate::window::{CustomCursor as RootCustomCursor, CustomCursorSource, Theme};
@@ -69,13 +69,21 @@ impl PanicInfo {
 pub struct ActiveEventLoop {
     delegate: Retained<ApplicationDelegate>,
     pub(super) mtm: MainThreadMarker,
+    native_input_origin: Option<MacOSNativeInputOrigin>,
 }
 
 impl ActiveEventLoop {
-    pub(super) fn new_root(delegate: Retained<ApplicationDelegate>) -> RootWindowTarget {
+    pub(super) fn new_root(
+        delegate: Retained<ApplicationDelegate>,
+        native_input_origin: Option<MacOSNativeInputOrigin>,
+    ) -> RootWindowTarget {
         let mtm = MainThreadMarker::from(&*delegate);
-        let p = Self { delegate, mtm };
+        let p = Self { delegate, mtm, native_input_origin };
         RootWindowTarget { p, _marker: PhantomData }
+    }
+
+    pub(crate) fn native_input_origin(&self) -> Option<&MacOSNativeInputOrigin> {
+        self.native_input_origin.as_ref()
     }
 
     pub(super) fn app_delegate(&self) -> &ApplicationDelegate {
@@ -253,7 +261,7 @@ impl<T> EventLoop<T> {
             sender,
             receiver: Rc::new(receiver),
             window_target: RootWindowTarget {
-                p: ActiveEventLoop { delegate, mtm },
+                p: ActiveEventLoop { delegate, mtm, native_input_origin: None },
                 _marker: PhantomData,
             },
             panic_info,

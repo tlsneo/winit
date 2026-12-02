@@ -2,6 +2,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::ptr;
+use std::rc::Rc;
 
 use objc2::rc::{Retained, WeakId};
 use objc2::runtime::{AnyObject, Sel};
@@ -30,7 +31,7 @@ use crate::event::{
     WindowEvent,
 };
 use crate::keyboard::{Key, KeyCode, KeyLocation, ModifiersState, NamedKey};
-use crate::platform::macos::OptionAsAlt;
+use crate::platform::macos::{MacOSNativeInput, MacOSNativeInputOrigin, OptionAsAlt};
 
 #[derive(Debug)]
 struct CursorState {
@@ -112,6 +113,7 @@ fn get_left_modifier_code(key: &Key) -> KeyCode {
 pub struct ViewState {
     /// Strong reference to the global application state.
     app_delegate: Retained<ApplicationDelegate>,
+    native_window_lifetime: u64,
 
     cursor_state: RefCell<CursorState>,
     ime_position: Cell<NSPoint>,
@@ -441,6 +443,7 @@ declare_class!(
         #[method(keyDown:)]
         fn key_down(&self, event: &NSEvent) {
             trace_scope!("keyDown:");
+            let origin = self.capture_native_input(event, None);
             {
                 let mut prev_input_source = self.ivars().input_source.borrow_mut();
                 let current_input_source = self.current_input_source();
@@ -474,7 +477,7 @@ declare_class!(
                 }
             }
 
-            self.update_modifiers(&event, false);
+            self.update_modifiers(&event, false, &origin);
 
             let had_ime_input = match self.ivars().ime_state.get() {
                 ImeState::Committed => {
@@ -489,7 +492,7 @@ declare_class!(
 
             if !had_ime_input || self.ivars().forward_key_to_app.get() {
                 let key_event = create_key_event(&event, true, unsafe { event.isARepeat() });
-                self.queue_event(WindowEvent::KeyboardInput {
+                self.queue_native_event(&origin, WindowEvent::KeyboardInput {
                     device_id: DEVICE_ID,
                     event: key_event,
                     is_synthetic: false,
@@ -500,16 +503,17 @@ declare_class!(
         #[method(keyUp:)]
         fn key_up(&self, event: &NSEvent) {
             trace_scope!("keyUp:");
+            let origin = self.capture_native_input(event, None);
 
             let event = replace_event(event, self.option_as_alt());
-            self.update_modifiers(&event, false);
+            self.update_modifiers(&event, false, &origin);
 
             // We want to send keyboard input when we are currently in the ground state.
             if matches!(
                 self.ivars().ime_state.get(),
                 ImeState::Ground | ImeState::Disabled
             ) {
-                self.queue_event(WindowEvent::KeyboardInput {
+                self.queue_native_event(&origin, WindowEvent::KeyboardInput {
                     device_id: DEVICE_ID,
                     event: create_key_event(&event, false, false),
                     is_synthetic: false,
@@ -521,7 +525,8 @@ declare_class!(
         fn flags_changed(&self, event: &NSEvent) {
             trace_scope!("flagsChanged:");
 
-            self.update_modifiers(event, true);
+            let origin = self.capture_native_input(event, None);
+            self.update_modifiers(event, true, &origin);
         }
 
         #[method(insertTab:)]
@@ -556,11 +561,12 @@ declare_class!(
             let event = NSApplication::sharedApplication(mtm)
                 .currentEvent()
                 .expect("could not find current event");
+            let origin = self.capture_native_input(&event, None);
 
-            self.update_modifiers(&event, false);
+            self.update_modifiers(&event, false, &origin);
             let event = create_key_event(&event, true, unsafe { event.isARepeat() });
 
-            self.queue_event(WindowEvent::KeyboardInput {
+            self.queue_native_event(&origin, WindowEvent::KeyboardInput {
                 device_id: DEVICE_ID,
                 event,
                 is_synthetic: false,
@@ -581,80 +587,92 @@ declare_class!(
         #[method(mouseDown:)]
         fn mouse_down(&self, event: &NSEvent) {
             trace_scope!("mouseDown:");
-            self.mouse_motion(event);
-            self.mouse_click(event, ElementState::Pressed);
+            let origin = self.capture_native_input(event, Some(unsafe { event.clickCount() }));
+            self.mouse_motion(event, &origin);
+            self.mouse_click(event, ElementState::Pressed, &origin);
         }
 
         #[method(mouseUp:)]
         fn mouse_up(&self, event: &NSEvent) {
             trace_scope!("mouseUp:");
-            self.mouse_motion(event);
-            self.mouse_click(event, ElementState::Released);
+            let origin = self.capture_native_input(event, Some(unsafe { event.clickCount() }));
+            self.mouse_motion(event, &origin);
+            self.mouse_click(event, ElementState::Released, &origin);
         }
 
         #[method(rightMouseDown:)]
         fn right_mouse_down(&self, event: &NSEvent) {
             trace_scope!("rightMouseDown:");
-            self.mouse_motion(event);
-            self.mouse_click(event, ElementState::Pressed);
+            let origin = self.capture_native_input(event, Some(unsafe { event.clickCount() }));
+            self.mouse_motion(event, &origin);
+            self.mouse_click(event, ElementState::Pressed, &origin);
         }
 
         #[method(rightMouseUp:)]
         fn right_mouse_up(&self, event: &NSEvent) {
             trace_scope!("rightMouseUp:");
-            self.mouse_motion(event);
-            self.mouse_click(event, ElementState::Released);
+            let origin = self.capture_native_input(event, Some(unsafe { event.clickCount() }));
+            self.mouse_motion(event, &origin);
+            self.mouse_click(event, ElementState::Released, &origin);
         }
 
         #[method(otherMouseDown:)]
         fn other_mouse_down(&self, event: &NSEvent) {
             trace_scope!("otherMouseDown:");
-            self.mouse_motion(event);
-            self.mouse_click(event, ElementState::Pressed);
+            let origin = self.capture_native_input(event, Some(unsafe { event.clickCount() }));
+            self.mouse_motion(event, &origin);
+            self.mouse_click(event, ElementState::Pressed, &origin);
         }
 
         #[method(otherMouseUp:)]
         fn other_mouse_up(&self, event: &NSEvent) {
             trace_scope!("otherMouseUp:");
-            self.mouse_motion(event);
-            self.mouse_click(event, ElementState::Released);
+            let origin = self.capture_native_input(event, Some(unsafe { event.clickCount() }));
+            self.mouse_motion(event, &origin);
+            self.mouse_click(event, ElementState::Released, &origin);
         }
 
         // No tracing on these because that would be overly verbose
 
         #[method(mouseMoved:)]
         fn mouse_moved(&self, event: &NSEvent) {
-            self.mouse_motion(event);
+            let origin = self.capture_native_input(event, None);
+            self.mouse_motion(event, &origin);
         }
 
         #[method(mouseDragged:)]
         fn mouse_dragged(&self, event: &NSEvent) {
-            self.mouse_motion(event);
+            let origin = self.capture_native_input(event, None);
+            self.mouse_motion(event, &origin);
         }
 
         #[method(rightMouseDragged:)]
         fn right_mouse_dragged(&self, event: &NSEvent) {
-            self.mouse_motion(event);
+            let origin = self.capture_native_input(event, None);
+            self.mouse_motion(event, &origin);
         }
 
         #[method(otherMouseDragged:)]
         fn other_mouse_dragged(&self, event: &NSEvent) {
-            self.mouse_motion(event);
+            let origin = self.capture_native_input(event, None);
+            self.mouse_motion(event, &origin);
         }
 
         #[method(mouseEntered:)]
-        fn mouse_entered(&self, _event: &NSEvent) {
+        fn mouse_entered(&self, event: &NSEvent) {
             trace_scope!("mouseEntered:");
-            self.queue_event(WindowEvent::CursorEntered {
+            let origin = self.capture_native_input(event, None);
+            self.queue_native_event(&origin, WindowEvent::CursorEntered {
                 device_id: DEVICE_ID,
             });
         }
 
         #[method(mouseExited:)]
-        fn mouse_exited(&self, _event: &NSEvent) {
+        fn mouse_exited(&self, event: &NSEvent) {
             trace_scope!("mouseExited:");
 
-            self.queue_event(WindowEvent::CursorLeft {
+            let origin = self.capture_native_input(event, None);
+            self.queue_native_event(&origin, WindowEvent::CursorLeft {
                 device_id: DEVICE_ID,
             });
         }
@@ -663,7 +681,8 @@ declare_class!(
         fn scroll_wheel(&self, event: &NSEvent) {
             trace_scope!("scrollWheel:");
 
-            self.mouse_motion(event);
+            let origin = self.capture_native_input(event, None);
+            self.mouse_motion(event, &origin);
 
             let delta = {
                 let (x, y) = unsafe { (event.scrollingDeltaX(), event.scrollingDeltaY()) };
@@ -690,10 +709,10 @@ declare_class!(
                 },
             };
 
-            self.update_modifiers(event, false);
+            self.update_modifiers(event, false, &origin);
 
             self.ivars().app_delegate.maybe_queue_device_event(DeviceEvent::MouseWheel { delta });
-            self.queue_event(WindowEvent::MouseWheel {
+            self.queue_native_event(&origin, WindowEvent::MouseWheel {
                 device_id: DEVICE_ID,
                 delta,
                 phase,
@@ -704,7 +723,8 @@ declare_class!(
         fn magnify_with_event(&self, event: &NSEvent) {
             trace_scope!("magnifyWithEvent:");
 
-            self.mouse_motion(event);
+            let origin = self.capture_native_input(event, None);
+            self.mouse_motion(event, &origin);
 
             #[allow(non_upper_case_globals)]
             let phase = match unsafe { event.phase() } {
@@ -715,7 +735,7 @@ declare_class!(
                 _ => return,
             };
 
-            self.queue_event(WindowEvent::PinchGesture {
+            self.queue_native_event(&origin, WindowEvent::PinchGesture {
                 device_id: DEVICE_ID,
                 delta: unsafe { event.magnification() },
                 phase,
@@ -726,9 +746,10 @@ declare_class!(
         fn smart_magnify_with_event(&self, event: &NSEvent) {
             trace_scope!("smartMagnifyWithEvent:");
 
-            self.mouse_motion(event);
+            let origin = self.capture_native_input(event, None);
+            self.mouse_motion(event, &origin);
 
-            self.queue_event(WindowEvent::DoubleTapGesture {
+            self.queue_native_event(&origin, WindowEvent::DoubleTapGesture {
                 device_id: DEVICE_ID,
             });
         }
@@ -737,7 +758,8 @@ declare_class!(
         fn rotate_with_event(&self, event: &NSEvent) {
             trace_scope!("rotateWithEvent:");
 
-            self.mouse_motion(event);
+            let origin = self.capture_native_input(event, None);
+            self.mouse_motion(event, &origin);
 
             #[allow(non_upper_case_globals)]
             let phase = match unsafe { event.phase() } {
@@ -748,7 +770,7 @@ declare_class!(
                 _ => return,
             };
 
-            self.queue_event(WindowEvent::RotationGesture {
+            self.queue_native_event(&origin, WindowEvent::RotationGesture {
                 device_id: DEVICE_ID,
                 delta: unsafe { event.rotation() },
                 phase,
@@ -759,7 +781,8 @@ declare_class!(
         fn pressure_change_with_event(&self, event: &NSEvent) {
             trace_scope!("pressureChangeWithEvent:");
 
-            self.queue_event(WindowEvent::TouchpadPressure {
+            let origin = self.capture_native_input(event, None);
+            self.queue_native_event(&origin, WindowEvent::TouchpadPressure {
                 device_id: DEVICE_ID,
                 pressure: unsafe { event.pressure() },
                 stage: unsafe { event.stage() } as i64,
@@ -793,6 +816,7 @@ impl WinitView {
         let mtm = MainThreadMarker::from(window);
         let this = mtm.alloc().set_ivars(ViewState {
             app_delegate: app_delegate.retain(),
+            native_window_lifetime: app_delegate.allocate_native_ordinal(),
             cursor_state: Default::default(),
             ime_position: Default::default(),
             ime_size: Default::default(),
@@ -833,6 +857,33 @@ impl WinitView {
         //
         // unsafe { msg_send_id![self, window] }
         self.ivars()._ns_window.load().expect("view to have a window")
+    }
+
+    fn capture_native_input(
+        &self,
+        event: &NSEvent,
+        click_count: Option<isize>,
+    ) -> Rc<MacOSNativeInput> {
+        let app = &self.ivars().app_delegate;
+        Rc::new(MacOSNativeInput {
+            window: crate::window::WindowId(self.window().id()),
+            window_lifetime: self.ivars().native_window_lifetime,
+            event_id: app.allocate_native_ordinal(),
+            event: event.retain(),
+            click_count,
+        })
+    }
+
+    fn queue_native_event(&self, input: &Rc<MacOSNativeInput>, event: WindowEvent) {
+        let app = &self.ivars().app_delegate;
+        app.maybe_queue_native_window_event(
+            input.window.0,
+            event,
+            MacOSNativeInputOrigin {
+                input: Rc::clone(input),
+                sequence: app.allocate_native_ordinal(),
+            },
+        );
     }
 
     fn queue_event(&self, event: WindowEvent) {
@@ -919,7 +970,12 @@ impl WinitView {
     }
 
     /// Update modifiers if `event` has something different
-    fn update_modifiers(&self, ns_event: &NSEvent, is_flags_changed_event: bool) {
+    fn update_modifiers(
+        &self,
+        ns_event: &NSEvent,
+        is_flags_changed_event: bool,
+        origin: &Rc<MacOSNativeInput>,
+    ) {
         use ElementState::{Pressed, Released};
 
         let current_modifiers = event_mods(ns_event);
@@ -1034,7 +1090,7 @@ impl WinitView {
                 drop(phys_mod_state);
 
                 for event in events {
-                    self.queue_event(event);
+                    self.queue_native_event(origin, event);
                 }
             }
         }
@@ -1043,22 +1099,29 @@ impl WinitView {
             return;
         }
 
-        self.queue_event(WindowEvent::ModifiersChanged(self.ivars().modifiers.get()));
+        self.queue_native_event(
+            origin,
+            WindowEvent::ModifiersChanged(self.ivars().modifiers.get()),
+        );
     }
 
-    fn mouse_click(&self, event: &NSEvent, button_state: ElementState) {
+    fn mouse_click(
+        &self,
+        event: &NSEvent,
+        button_state: ElementState,
+        origin: &Rc<MacOSNativeInput>,
+    ) {
         let button = mouse_button(event);
 
-        self.update_modifiers(event, false);
+        self.update_modifiers(event, false, origin);
 
-        self.queue_event(WindowEvent::MouseInput {
-            device_id: DEVICE_ID,
-            state: button_state,
-            button,
-        });
+        self.queue_native_event(
+            origin,
+            WindowEvent::MouseInput { device_id: DEVICE_ID, state: button_state, button },
+        );
     }
 
-    fn mouse_motion(&self, event: &NSEvent) {
+    fn mouse_motion(&self, event: &NSEvent, origin: &Rc<MacOSNativeInput>) {
         let window_point = unsafe { event.locationInWindow() };
         let view_point = self.convertPoint_fromView(window_point, None);
         let frame = self.frame();
@@ -1077,12 +1140,15 @@ impl WinitView {
 
         let view_point = LogicalPosition::new(view_point.x, view_point.y);
 
-        self.update_modifiers(event, false);
+        self.update_modifiers(event, false, origin);
 
-        self.queue_event(WindowEvent::CursorMoved {
-            device_id: DEVICE_ID,
-            position: view_point.to_physical(self.scale_factor()),
-        });
+        self.queue_native_event(
+            origin,
+            WindowEvent::CursorMoved {
+                device_id: DEVICE_ID,
+                position: view_point.to_physical(self.scale_factor()),
+            },
+        );
     }
 }
 

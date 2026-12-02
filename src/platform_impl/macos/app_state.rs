@@ -16,6 +16,7 @@ use super::observer::{EventLoopWaker, RunLoop};
 use super::{menu, WindowId, DEVICE_ID};
 use crate::event::{DeviceEvent, Event, StartCause, WindowEvent};
 use crate::event_loop::{ActiveEventLoop as RootActiveEventLoop, ControlFlow};
+use crate::platform::macos::MacOSNativeInputOrigin;
 use crate::window::WindowId as RootWindowId;
 
 #[derive(Debug)]
@@ -40,6 +41,7 @@ pub(super) struct AppState {
     start_time: Cell<Option<Instant>>,
     wait_timeout: Cell<Option<Instant>>,
     pending_redraw: RefCell<Vec<WindowId>>,
+    next_native_ordinal: Cell<u64>,
     // NOTE: This is strongly referenced by our `NSWindowDelegate` and our `NSView` subclass, and
     // as such should be careful to not add fields that, in turn, strongly reference those.
 }
@@ -98,6 +100,7 @@ impl ApplicationDelegate {
             start_time: Cell::new(None),
             wait_timeout: Cell::new(None),
             pending_redraw: RefCell::new(vec![]),
+            next_native_ordinal: Cell::new(0),
         });
         unsafe { msg_send_id![super(this), init] }
     }
@@ -262,6 +265,29 @@ impl ApplicationDelegate {
         self.ivars().control_flow.get()
     }
 
+    pub(crate) fn allocate_native_ordinal(&self) -> u64 {
+        let next = self
+            .ivars()
+            .next_native_ordinal
+            .get()
+            .checked_add(1)
+            .expect("native input ordinal exhausted");
+        self.ivars().next_native_ordinal.set(next);
+        next
+    }
+
+    pub(crate) fn maybe_queue_native_window_event(
+        &self,
+        window_id: WindowId,
+        event: WindowEvent,
+        origin: MacOSNativeInputOrigin,
+    ) {
+        self.maybe_queue_event_with_origin(
+            Event::WindowEvent { window_id: RootWindowId(window_id), event },
+            Some(origin),
+        );
+    }
+
     pub fn maybe_queue_window_event(&self, window_id: WindowId, event: WindowEvent) {
         self.maybe_queue_event(Event::WindowEvent { window_id: RootWindowId(window_id), event });
     }
@@ -304,6 +330,15 @@ impl ApplicationDelegate {
 
     #[track_caller]
     fn maybe_queue_event(&self, event: Event<HandlePendingUserEvents>) {
+        self.maybe_queue_event_with_origin(event, None);
+    }
+
+    #[track_caller]
+    fn maybe_queue_event_with_origin(
+        &self,
+        event: Event<HandlePendingUserEvents>,
+        origin: Option<MacOSNativeInputOrigin>,
+    ) {
         // Most programmer actions in AppKit (e.g. change window fullscreen, set focused, etc.)
         // result in an event being queued, and applied at a later point.
         //
@@ -311,17 +346,30 @@ impl ApplicationDelegate {
         // so to make sure that we don't encounter re-entrancy issues, we first check if we're
         // currently handling another event, and if we are, we queue the event instead.
         if !self.ivars().event_handler.in_use() {
-            self.handle_event(event);
+            self.handle_event_with_origin(event, origin);
         } else {
             tracing::debug!(?event, "had to queue event since another is currently being handled");
             let this = self.retain();
-            self.ivars().run_loop.queue_closure(move || this.handle_event(event));
+            self.ivars()
+                .run_loop
+                .queue_closure(move || this.handle_event_with_origin(event, origin));
         }
     }
 
     #[track_caller]
     fn handle_event(&self, event: Event<HandlePendingUserEvents>) {
-        self.ivars().event_handler.handle_event(event, &ActiveEventLoop::new_root(self.retain()))
+        self.handle_event_with_origin(event, None)
+    }
+
+    #[track_caller]
+    fn handle_event_with_origin(
+        &self,
+        event: Event<HandlePendingUserEvents>,
+        origin: Option<MacOSNativeInputOrigin>,
+    ) {
+        self.ivars()
+            .event_handler
+            .handle_event(event, &ActiveEventLoop::new_root(self.retain(), origin))
     }
 
     /// dispatch `NewEvents(Init)` + `Resumed`

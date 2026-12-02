@@ -84,6 +84,13 @@
 
 use std::os::raw::c_void;
 
+#[cfg(target_os = "macos")]
+use objc2::rc::Retained;
+#[cfg(target_os = "macos")]
+use objc2_app_kit::NSEvent;
+#[cfg(target_os = "macos")]
+use std::rc::Rc;
+
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
@@ -478,6 +485,10 @@ impl MonitorHandleExtMacOS for MonitorHandle {
 
 /// Additional methods on [`ActiveEventLoop`] that are specific to macOS.
 pub trait ActiveEventLoopExtMacOS {
+    /// Original AppKit responder input retained by this exact Winit delivery.
+    /// Absent for events that did not come from the tagged native conversion.
+    #[cfg(target_os = "macos")]
+    fn native_input_origin(&self) -> Option<&MacOSNativeInputOrigin>;
     /// Hide the entire application. In most applications this is typically triggered with
     /// Command-H.
     fn hide_application(&self);
@@ -493,6 +504,11 @@ pub trait ActiveEventLoopExtMacOS {
 }
 
 impl ActiveEventLoopExtMacOS for ActiveEventLoop {
+    #[cfg(target_os = "macos")]
+    fn native_input_origin(&self) -> Option<&MacOSNativeInputOrigin> {
+        self.p.native_input_origin()
+    }
+
     fn hide_application(&self) {
         self.p.hide_application()
     }
@@ -507,6 +523,71 @@ impl ActiveEventLoopExtMacOS for ActiveEventLoop {
 
     fn allows_automatic_window_tabbing(&self) -> bool {
         self.p.allows_automatic_window_tabbing()
+    }
+}
+
+// One original responder invocation. Rc deliberately keeps the native object
+// on the owning event-loop thread. A converted event may outlive its callback.
+#[cfg(target_os = "macos")]
+pub(crate) struct MacOSNativeInput {
+    pub(crate) window: crate::window::WindowId,
+    pub(crate) window_lifetime: u64,
+    pub(crate) event_id: u64,
+    pub(crate) event: Retained<NSEvent>,
+    pub(crate) click_count: Option<isize>,
+}
+
+#[cfg(target_os = "macos")]
+impl std::fmt::Debug for MacOSNativeInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // NSEvent's Debug/description may include entered text. Keep the
+        // retained event object out of normal event-loop diagnostics.
+        f.debug_struct("MacOSNativeInput")
+            .field("window", &self.window)
+            .field("window_lifetime", &self.window_lifetime)
+            .field("event_id", &self.event_id)
+            .field("click_count", &self.click_count)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Source of one actual output of an AppKit responder invocation.
+/// The ordinal is assigned before Winit queues the output, not at delivery.
+/// Modifier outputs may be reconciled from flags; they are not proof of a
+/// physical key-up. This record grants no application input authority.
+#[cfg(target_os = "macos")]
+#[derive(Clone, Debug)]
+pub struct MacOSNativeInputOrigin {
+    pub(crate) input: Rc<MacOSNativeInput>,
+    pub(crate) sequence: u64,
+}
+
+#[cfg(target_os = "macos")]
+impl MacOSNativeInputOrigin {
+    /// Window whose original view produced the input.
+    pub fn window_id(&self) -> crate::window::WindowId {
+        self.input.window
+    }
+    /// Non-reused lifetime within the owning Winit application delegate.
+    pub fn window_lifetime(&self) -> u64 {
+        self.input.window_lifetime
+    }
+    /// Original responder invocation identifier, shared by its outputs.
+    pub fn event_id(&self) -> u64 {
+        self.input.event_id
+    }
+    /// Sequence at the actual native output enqueue boundary.
+    pub fn sequence(&self) -> u64 {
+        self.sequence
+    }
+    /// AppKit button event click count, never inferred from timestamps.
+    pub fn click_count(&self) -> Option<isize> {
+        self.input.click_count
+    }
+    /// Borrowed opaque original NSEvent pointer, valid while this record lives.
+    /// Any native use must obey the AppKit ABI and owning-thread contract.
+    pub fn native_event_ptr(&self) -> *const c_void {
+        (&*self.input.event as *const NSEvent).cast()
     }
 }
 
