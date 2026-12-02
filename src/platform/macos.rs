@@ -169,6 +169,17 @@ pub enum MacOSImeEnd {
     BindingRevoked,
 }
 
+/// Exact explicit replacement in the adopted visible UTF-8 text, before
+/// this native callback changes its mark. It belongs to this event only.
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MacOSImeReplacement {
+    /// Ordered visible UTF-8 byte boundaries.
+    pub visible_range: [usize; 2],
+    /// Original query revisions, not a newly issued operation identity.
+    pub version: [u64; 5],
+}
+
 /// Metadata of this exact original Winit IME event.
 #[cfg(target_os = "macos")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -177,6 +188,8 @@ pub struct MacOSImeEventFacts {
     pub context: MacOSImeContext,
     /// Present only for an actual terminal event.
     pub end: Option<MacOSImeEnd>,
+    /// Actual explicit replacement, if not the original default/marked range.
+    pub replacement: Option<MacOSImeReplacement>,
 }
 
 #[cfg(target_os = "macos")]
