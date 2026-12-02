@@ -489,6 +489,10 @@ pub trait ActiveEventLoopExtMacOS {
     /// Absent for events that did not come from the tagged native conversion.
     #[cfg(target_os = "macos")]
     fn native_input_origin(&self) -> Option<&MacOSNativeInputOrigin>;
+    /// Original queue ordinal for a user event submitted through the ordered
+    /// main-thread API, not for ordinary proxy wakeups or native input.
+    #[cfg(target_os = "macos")]
+    fn ordered_user_sequence(&self) -> Option<u64>;
     /// Hide the entire application. In most applications this is typically triggered with
     /// Command-H.
     fn hide_application(&self);
@@ -509,6 +513,11 @@ impl ActiveEventLoopExtMacOS for ActiveEventLoop {
         self.p.native_input_origin()
     }
 
+    #[cfg(target_os = "macos")]
+    fn ordered_user_sequence(&self) -> Option<u64> {
+        self.p.ordered_user_sequence()
+    }
+
     fn hide_application(&self) {
         self.p.hide_application()
     }
@@ -523,6 +532,23 @@ impl ActiveEventLoopExtMacOS for ActiveEventLoop {
 
     fn allows_automatic_window_tabbing(&self) -> bool {
         self.p.allows_automatic_window_tabbing()
+    }
+}
+
+/// Main-thread ordered user events use the same original RunLoop delivery
+/// path as responder window events. Ordinary send_event remains unchanged.
+#[cfg(target_os = "macos")]
+pub trait EventLoopProxyExtMacOS<T: 'static> {
+    /// Queue a user event on the live original macOS event loop, after earlier
+    /// queued responder outputs. Success is submission, not consumption.
+    /// Returns the original event if called off-main-thread or after exit.
+    fn queue_ordered_event(&self, event: T) -> Result<(), crate::event_loop::EventLoopClosed<T>>;
+}
+
+#[cfg(target_os = "macos")]
+impl<T: 'static> EventLoopProxyExtMacOS<T> for crate::event_loop::EventLoopProxy<T> {
+    fn queue_ordered_event(&self, event: T) -> Result<(), crate::event_loop::EventLoopClosed<T>> {
+        self.queue_ordered_event_impl(event)
     }
 }
 

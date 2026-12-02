@@ -1,6 +1,8 @@
+use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::mem;
 use std::rc::Weak;
+use std::sync::Arc;
 use std::time::Instant;
 
 use objc2::rc::Retained;
@@ -42,6 +44,8 @@ pub(super) struct AppState {
     wait_timeout: Cell<Option<Instant>>,
     pending_redraw: RefCell<Vec<WindowId>>,
     next_native_ordinal: Cell<u64>,
+    delivery_owner: Arc<()>,
+    queued_deliveries: Cell<usize>,
     // NOTE: This is strongly referenced by our `NSWindowDelegate` and our `NSView` subclass, and
     // as such should be careful to not add fields that, in turn, strongly reference those.
 }
@@ -101,6 +105,8 @@ impl ApplicationDelegate {
             wait_timeout: Cell::new(None),
             pending_redraw: RefCell::new(vec![]),
             next_native_ordinal: Cell::new(0),
+            delivery_owner: Arc::new(()),
+            queued_deliveries: Cell::new(0),
         });
         unsafe { msg_send_id![super(this), init] }
     }
@@ -175,15 +181,35 @@ impl ApplicationDelegate {
     }
 
     pub fn get(mtm: MainThreadMarker) -> Retained<Self> {
+        Self::try_get(mtm)
+            .expect("tried to get a delegate that was not the one Winit has registered")
+    }
+
+    pub(super) fn try_get(mtm: MainThreadMarker) -> Option<Retained<Self>> {
         let app = NSApplication::sharedApplication(mtm);
-        let delegate =
-            unsafe { app.delegate() }.expect("a delegate was not configured on the application");
+        let delegate = unsafe { app.delegate() }?;
         if delegate.is_kind_of::<Self>() {
-            // SAFETY: Just checked that the delegate is an instance of `ApplicationDelegate`
-            unsafe { Retained::cast(delegate) }
+            // SAFETY: Just checked that the delegate is an instance of ApplicationDelegate.
+            Some(unsafe { Retained::cast(delegate) })
         } else {
-            panic!("tried to get a delegate that was not the one Winit has registered")
+            None
         }
+    }
+
+    pub(super) fn delivery_owner(&self) -> &Arc<()> {
+        &self.ivars().delivery_owner
+    }
+
+    pub(super) fn accepts_ordered_user_events(&self) -> bool {
+        self.is_running() && !self.exiting()
+    }
+
+    pub(super) fn queue_ordered_user_event(&self, value: Box<dyn Any>) {
+        let sequence = self.allocate_native_ordinal();
+        self.queue_delivery(
+            Event::UserEvent(HandlePendingUserEvents::Ordered { sequence, value }),
+            None,
+        );
     }
 
     /// Place the event handler in the application delegate for the duration
@@ -345,15 +371,37 @@ impl ApplicationDelegate {
         // However, it is not documented which actions do this, and which ones are done immediately,
         // so to make sure that we don't encounter re-entrancy issues, we first check if we're
         // currently handling another event, and if we are, we queue the event instead.
-        if !self.ivars().event_handler.in_use() {
+        if !self.ivars().event_handler.in_use() && self.ivars().queued_deliveries.get() == 0 {
             self.handle_event_with_origin(event, origin);
         } else {
-            tracing::debug!(?event, "had to queue event since another is currently being handled");
-            let this = self.retain();
-            self.ivars()
-                .run_loop
-                .queue_closure(move || this.handle_event_with_origin(event, origin));
+            self.queue_delivery(event, origin);
         }
+    }
+
+    // Share the original RunLoop closure order, including when another event
+    // arrives outside the handler while an earlier queued delivery is pending.
+    fn queue_delivery(
+        &self,
+        event: Event<HandlePendingUserEvents>,
+        origin: Option<MacOSNativeInputOrigin>,
+    ) {
+        let pending = &self.ivars().queued_deliveries;
+        pending.set(pending.get() + 1);
+        let this = self.retain();
+        self.ivars().run_loop.queue_closure(move || {
+            let pending = &this.ivars().queued_deliveries;
+            pending.set(pending.get() - 1);
+            // Preserve original Winit lifecycle delivery, including teardown.
+            // Only the newly submitted explicit user event closes with its
+            // owning loop; never discard a native WindowDestroyed callback.
+            if matches!(&event, Event::UserEvent(HandlePendingUserEvents::Ordered { .. }))
+                && !this.accepts_ordered_user_events()
+            {
+                return;
+            }
+            this.handle_event_with_origin(event, origin);
+        });
+        self.ivars().run_loop.wakeup();
     }
 
     #[track_caller]
@@ -367,9 +415,14 @@ impl ApplicationDelegate {
         event: Event<HandlePendingUserEvents>,
         origin: Option<MacOSNativeInputOrigin>,
     ) {
-        self.ivars()
-            .event_handler
-            .handle_event(event, &ActiveEventLoop::new_root(self.retain(), origin))
+        let ordered_user_sequence = match &event {
+            Event::UserEvent(HandlePendingUserEvents::Ordered { sequence, .. }) => Some(*sequence),
+            _ => None,
+        };
+        self.ivars().event_handler.handle_event(
+            event,
+            &ActiveEventLoop::new_root(self.retain(), origin, ordered_user_sequence),
+        )
     }
 
     /// dispatch `NewEvents(Init)` + `Resumed`
@@ -427,7 +480,7 @@ impl ApplicationDelegate {
             return;
         }
 
-        self.handle_event(Event::UserEvent(HandlePendingUserEvents));
+        self.handle_event(Event::UserEvent(HandlePendingUserEvents::Drain));
 
         let redraw = mem::take(&mut *self.ivars().pending_redraw.borrow_mut());
         for window_id in redraw {
@@ -461,7 +514,10 @@ impl ApplicationDelegate {
 }
 
 #[derive(Debug)]
-pub(crate) struct HandlePendingUserEvents;
+pub(crate) enum HandlePendingUserEvents {
+    Drain,
+    Ordered { sequence: u64, value: Box<dyn Any> },
+}
 
 /// Returns the minimum `Option<Instant>`, taking into account that `None`
 /// equates to an infinite timeout, not a zero timeout (so can't just use

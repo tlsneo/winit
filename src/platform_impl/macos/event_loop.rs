@@ -6,7 +6,7 @@ use std::os::raw::c_void;
 use std::panic::{catch_unwind, resume_unwind, RefUnwindSafe, UnwindSafe};
 use std::ptr;
 use std::rc::{Rc, Weak};
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc, Weak as SyncWeak};
 use std::time::{Duration, Instant};
 
 use core_foundation::base::{CFIndex, CFRelease};
@@ -70,20 +70,26 @@ pub struct ActiveEventLoop {
     delegate: Retained<ApplicationDelegate>,
     pub(super) mtm: MainThreadMarker,
     native_input_origin: Option<MacOSNativeInputOrigin>,
+    ordered_user_sequence: Option<u64>,
 }
 
 impl ActiveEventLoop {
     pub(super) fn new_root(
         delegate: Retained<ApplicationDelegate>,
         native_input_origin: Option<MacOSNativeInputOrigin>,
+        ordered_user_sequence: Option<u64>,
     ) -> RootWindowTarget {
         let mtm = MainThreadMarker::from(&*delegate);
-        let p = Self { delegate, mtm, native_input_origin };
+        let p = Self { delegate, mtm, native_input_origin, ordered_user_sequence };
         RootWindowTarget { p, _marker: PhantomData }
     }
 
     pub(crate) fn native_input_origin(&self) -> Option<&MacOSNativeInputOrigin> {
         self.native_input_origin.as_ref()
+    }
+
+    pub(crate) fn ordered_user_sequence(&self) -> Option<u64> {
+        self.ordered_user_sequence
     }
 
     pub(super) fn app_delegate(&self) -> &ApplicationDelegate {
@@ -180,11 +186,17 @@ fn map_user_event<T: 'static>(
 ) -> impl FnMut(Event<HandlePendingUserEvents>, &RootWindowTarget) {
     move |event, window_target| match event.map_nonuser_event() {
         Ok(event) => (handler)(event, window_target),
-        Err(_) => {
+        Err(Event::UserEvent(HandlePendingUserEvents::Drain)) => {
             for event in receiver.try_iter() {
                 (handler)(Event::UserEvent(event), window_target);
             }
         },
+        Err(Event::UserEvent(HandlePendingUserEvents::Ordered { value, .. })) => {
+            // Exact original proxy type, established by its live delegate.
+            let value = value.downcast::<T>().expect("original ordered event type");
+            (handler)(Event::UserEvent(*value), window_target);
+        },
+        Err(_) => unreachable!(),
     }
 }
 
@@ -261,7 +273,12 @@ impl<T> EventLoop<T> {
             sender,
             receiver: Rc::new(receiver),
             window_target: RootWindowTarget {
-                p: ActiveEventLoop { delegate, mtm, native_input_origin: None },
+                p: ActiveEventLoop {
+                    delegate,
+                    mtm,
+                    native_input_origin: None,
+                    ordered_user_sequence: None,
+                },
                 _marker: PhantomData,
             },
             panic_info,
@@ -393,7 +410,7 @@ impl<T> EventLoop<T> {
     }
 
     pub fn create_proxy(&self) -> EventLoopProxy<T> {
-        EventLoopProxy::new(self.sender.clone())
+        EventLoopProxy::new(self.sender.clone(), Arc::downgrade(self.delegate.delivery_owner()))
     }
 }
 
@@ -470,6 +487,7 @@ pub fn stop_app_on_panic<F: FnOnce() -> R + UnwindSafe, R>(
 pub struct EventLoopProxy<T> {
     sender: mpsc::Sender<T>,
     source: CFRunLoopSourceRef,
+    delivery_owner: SyncWeak<()>,
 }
 
 unsafe impl<T: Send> Send for EventLoopProxy<T> {}
@@ -485,12 +503,12 @@ impl<T> Drop for EventLoopProxy<T> {
 
 impl<T> Clone for EventLoopProxy<T> {
     fn clone(&self) -> Self {
-        EventLoopProxy::new(self.sender.clone())
+        EventLoopProxy::new(self.sender.clone(), self.delivery_owner.clone())
     }
 }
 
 impl<T> EventLoopProxy<T> {
-    fn new(sender: mpsc::Sender<T>) -> Self {
+    fn new(sender: mpsc::Sender<T>, delivery_owner: SyncWeak<()>) -> Self {
         unsafe {
             // just wake up the eventloop
             extern "C" fn event_loop_proxy_handler(_: *const c_void) {}
@@ -514,8 +532,27 @@ impl<T> EventLoopProxy<T> {
             CFRunLoopAddSource(rl, source, kCFRunLoopCommonModes);
             CFRunLoopWakeUp(rl);
 
-            EventLoopProxy { sender, source }
+            EventLoopProxy { sender, source, delivery_owner }
         }
+    }
+
+    pub(crate) fn queue_ordered_event(&self, event: T) -> Result<(), EventLoopClosed<T>>
+    where
+        T: 'static,
+    {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return Err(EventLoopClosed(event));
+        };
+        let Some(delegate) = ApplicationDelegate::try_get(mtm) else {
+            return Err(EventLoopClosed(event));
+        };
+        if !self.delivery_owner.ptr_eq(&Arc::downgrade(delegate.delivery_owner()))
+            || !delegate.accepts_ordered_user_events()
+        {
+            return Err(EventLoopClosed(event));
+        }
+        delegate.queue_ordered_user_event(Box::new(event));
+        Ok(())
     }
 
     pub fn send_event(&self, event: T) -> Result<(), EventLoopClosed<T>> {

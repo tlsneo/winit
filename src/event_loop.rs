@@ -557,6 +557,11 @@ impl<T: 'static> Clone for EventLoopProxy<T> {
 }
 
 impl<T: 'static> EventLoopProxy<T> {
+    #[cfg(macos_platform)]
+    pub(crate) fn queue_ordered_event_impl(&self, event: T) -> Result<(), EventLoopClosed<T>> {
+        self.event_loop_proxy.queue_ordered_event(event)
+    }
+
     /// Send an event to the [`EventLoop`] from which this proxy was created. This emits a
     /// `UserEvent(event)` event in the event loop, where `event` is the value passed to this
     /// function.
